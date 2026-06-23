@@ -1,0 +1,4 @@
+.build/
+PromptWatcher.app/Contents/MacOS/
+.swiftpm/
+.DS_Store
