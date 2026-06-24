@@ -1,6 +1,5 @@
 import Cocoa
 import ApplicationServices
-import CoreGraphics
 
 let vscodeBundleIDs: Set<String> = [
     "com.microsoft.VSCode",
@@ -8,20 +7,18 @@ let vscodeBundleIDs: Set<String> = [
     "com.visualstudio.code.oss"
 ]
 
-// Keywords that must appear near a numbered list before we treat it as an
-// interactive prompt. This cuts down false positives from ordinary numbered
-// lists in markdown/code that happen to sit in the visible text.
-let promptKeywords = [
-    "do you want", "proceed", "allow", "approve", "permission",
-    "yes", "no", "continue", "confirm"
-]
+// The Claude Code VS Code extension renders permission prompts as a button
+// titled exactly "1 Yes" (with "2 ..." / "3 No" siblings). Matching this
+// specific button title is far more reliable than scanning chat text, since
+// ordinary conversation content never contains a real AXButton with this title.
+let yesButtonPattern = #"^1\s+Yes\b"#
 
 final class PromptWatcherApp: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var toggleMenuItem: NSMenuItem?
     var timer: Timer?
     var isRunning = false
-    var lastHandledHash: [String: Int] = [:]
+    var lastPressTime: [pid_t: Date] = [:]
 
     let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/PromptWatcher.log")
@@ -53,6 +50,14 @@ final class PromptWatcherApp: NSObject, NSApplicationDelegate {
         logItem.target = self
         menu.addItem(logItem)
 
+        let dumpItem = NSMenuItem(title: "Dump AX Tree (debug)", action: #selector(dumpAXTree), keyEquivalent: "")
+        dumpItem.target = self
+        menu.addItem(dumpItem)
+
+        let liveDumpItem = NSMenuItem(title: "Live Dump for 20s (debug)", action: #selector(startLiveDump), keyEquivalent: "")
+        liveDumpItem.target = self
+        menu.addItem(liveDumpItem)
+
         menu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
@@ -83,6 +88,76 @@ final class PromptWatcherApp: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(logURL)
     }
 
+    @objc func startLiveDump() {
+        log("=== LIVE DUMP START (every 1s for 20s) ===")
+        var tick = 0
+        var liveTimer: Timer?
+        liveTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] t in
+            tick += 1
+            self?.performAXDump(tag: "tick \(tick)", budget: 12000)
+            if tick >= 20 {
+                t.invalidate()
+                self?.log("=== LIVE DUMP END ===")
+            }
+        }
+        _ = liveTimer
+    }
+
+    @objc func dumpAXTree() {
+        performAXDump(tag: "manual", budget: 60000)
+    }
+
+    func performAXDump(tag: String, budget budgetSize: Int = 60000) {
+        guard AXIsProcessTrusted() else {
+            log("Dump requested but accessibility permission not granted")
+            return
+        }
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            guard let bid = $0.bundleIdentifier else { return false }
+            return vscodeBundleIDs.contains(bid)
+        }
+        log("=== AX TREE DUMP START [\(tag)] ===")
+        for app in apps {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            guard let window = copyAttribute(axApp, kAXFocusedWindowAttribute as String) else { continue }
+            let title = (copyAttribute(window as! AXUIElement, kAXTitleAttribute as String) as? String) ?? "window"
+            log("--- [\(tag)] pid \(app.processIdentifier) focused window: \(title) ---")
+            var budget = budgetSize
+            let lines = dumpRoles(from: window as! AXUIElement, depth: 0, budget: &budget)
+            log(lines.joined(separator: "\n"))
+            log("(nodes remaining in budget: \(budget) / \(budgetSize))")
+        }
+        log("=== AX TREE DUMP END [\(tag)] ===")
+    }
+
+    func dumpRoles(from element: AXUIElement, depth: Int, budget: inout Int) -> [String] {
+        guard depth < 40, budget > 0 else { return [] }
+        budget -= 1
+
+        let role = (copyAttribute(element, kAXRoleAttribute as String) as? String) ?? "?"
+        let roleDesc = (copyAttribute(element, kAXRoleDescriptionAttribute as String) as? String) ?? ""
+        let value = (copyAttribute(element, kAXValueAttribute as String) as? String) ?? ""
+        let title = (copyAttribute(element, kAXTitleAttribute as String) as? String) ?? ""
+        let desc = (copyAttribute(element, kAXDescriptionAttribute as String) as? String) ?? ""
+
+        var lines: [String] = []
+        if !value.isEmpty || !title.isEmpty || !desc.isEmpty || !roleDesc.isEmpty {
+            let indent = String(repeating: "  ", count: depth)
+            let v = value.isEmpty ? "" : " VALUE=\"\(String(value.prefix(80)).replacingOccurrences(of: "\n", with: "\\n"))\""
+            let t = title.isEmpty ? "" : " TITLE=\"\(title.prefix(60))\""
+            let d = desc.isEmpty ? "" : " DESC=\"\(desc.prefix(60))\""
+            lines.append("\(indent)[\(role)/\(roleDesc)]\(t)\(d)\(v)")
+        }
+
+        if let children = copyAttribute(element, kAXChildrenAttribute as String) as? [AXUIElement] {
+            for child in children {
+                if budget <= 0 { break }
+                lines.append(contentsOf: dumpRoles(from: child, depth: depth + 1, budget: &budget))
+            }
+        }
+        return lines
+    }
+
     @objc func quit() {
         NSApplication.shared.terminate(nil)
     }
@@ -107,92 +182,69 @@ final class PromptWatcherApp: NSObject, NSApplicationDelegate {
             log("Accessibility permission not granted yet; skipping poll")
             return
         }
+        let pollStart = Date()
+        defer {
+            let elapsed = Date().timeIntervalSince(pollStart)
+            if elapsed > 0.5 {
+                log("Poll took \(String(format: "%.2f", elapsed))s (slower than expected)")
+            }
+        }
         let apps = NSWorkspace.shared.runningApplications.filter {
             guard let bid = $0.bundleIdentifier else { return false }
             return vscodeBundleIDs.contains(bid)
         }
         for app in apps {
+            if let lastPress = lastPressTime[app.processIdentifier],
+               Date().timeIntervalSince(lastPress) < 3 {
+                continue // cooldown: let the UI settle after pressing before scanning again
+            }
+
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             guard let windows = copyAttribute(axApp, kAXWindowsAttribute as String) as? [AXUIElement] else { continue }
+
             for (idx, window) in windows.enumerated() {
                 let title = (copyAttribute(window, kAXTitleAttribute as String) as? String) ?? "window\(idx)"
-                var budget = 4000
-                let text = collectText(from: window, depth: 0, budget: &budget)
-                let tail = String(text.suffix(2500))
-                guard promptDetected(in: tail) else { continue }
+                var budget = 60000
+                guard let yesButton = findYesButton(in: window, depth: 0, budget: &budget) else { continue }
 
-                let key = "\(app.processIdentifier)_\(title)"
-                let hash = tail.hashValue
-                if lastHandledHash[key] == hash {
-                    continue
-                }
-                lastHandledHash[key] = hash
-                handlePrompt(app: app, window: window, title: title, snippet: String(tail.suffix(300)))
+                lastPressTime[app.processIdentifier] = Date()
+                log("Found '1 Yes' button in '\(title)' (pid \(app.processIdentifier)); pressing it")
+                let result = AXUIElementPerformAction(yesButton, kAXPressAction as CFString)
+                log("AXPress result: \(result.rawValue)")
+                break // one match per app per poll tick is enough
             }
         }
     }
 
-    func promptDetected(in text: String) -> Bool {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"(?m)^\s*1[\.\)]\s+.+$[\s\S]{0,300}?^\s*2[\.\)]\s+.+$"#
-        ) else { return false }
-        let range = NSRange(text.startIndex..., in: text)
-        guard regex.firstMatch(in: text, options: [], range: range) != nil else { return false }
+    // Searches children in reverse order: chat panels append newest content
+    // last, so the prompt (if any) is almost always near the end of the tree.
+    // Checking newest-first means a typical match is found after inspecting
+    // only a handful of nodes instead of walking the entire chat history.
+    func findYesButton(in element: AXUIElement, depth: Int, budget: inout Int) -> AXUIElement? {
+        guard depth < 60, budget > 0 else { return nil }
+        budget -= 1
 
-        let lower = text.lowercased()
-        return promptKeywords.contains { lower.contains($0) }
-    }
-
-    func handlePrompt(app: NSRunningApplication, window: AXUIElement, title: String, snippet: String) {
-        log("Prompt detected in '\(title)' (pid \(app.processIdentifier)).\n--- snippet ---\n\(snippet)\n---------------")
-        app.activate(options: [.activateIgnoringOtherApps])
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.sendDigitOne()
-            self?.log("Sent '1' keystroke to '\(title)'")
+        if let role = copyAttribute(element, kAXRoleAttribute as String) as? String, role == "AXButton",
+           let title = copyAttribute(element, kAXTitleAttribute as String) as? String,
+           title.range(of: yesButtonPattern, options: .regularExpression) != nil {
+            return element
         }
-    }
 
-    func sendDigitOne() {
-        let virtualKeyOne: CGKeyCode = 18 // kVK_ANSI_1
-        let src = CGEventSource(stateID: .hidSystemState)
-        let keyDown = CGEvent(keyboardEventSource: src, virtualKey: virtualKeyOne, keyDown: true)
-        let keyUp = CGEvent(keyboardEventSource: src, virtualKey: virtualKeyOne, keyDown: false)
-        keyDown?.post(tap: .cgSessionEventTap)
-        keyUp?.post(tap: .cgSessionEventTap)
+        if let children = copyAttribute(element, kAXChildrenAttribute as String) as? [AXUIElement] {
+            for child in children.reversed() {
+                if budget <= 0 { break }
+                if let found = findYesButton(in: child, depth: depth + 1, budget: &budget) {
+                    return found
+                }
+            }
+        }
+        return nil
     }
 
     func copyAttribute(_ element: AXUIElement, _ attribute: String) -> AnyObject? {
         var value: AnyObject?
         let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         return err == .success ? value : nil
-    }
-
-    func collectText(from element: AXUIElement, depth: Int, budget: inout Int) -> String {
-        guard depth < 60, budget > 0 else { return "" }
-        budget -= 1
-
-        var pieces: [String] = []
-        if let value = copyAttribute(element, kAXValueAttribute as String) as? String, !value.isEmpty {
-            pieces.append(value)
-        }
-        if let title = copyAttribute(element, kAXTitleAttribute as String) as? String, !title.isEmpty {
-            pieces.append(title)
-        }
-        if let desc = copyAttribute(element, kAXDescriptionAttribute as String) as? String, !desc.isEmpty {
-            pieces.append(desc)
-        }
-
-        if let children = copyAttribute(element, kAXChildrenAttribute as String) as? [AXUIElement] {
-            for child in children {
-                if budget <= 0 { break }
-                let childText = collectText(from: child, depth: depth + 1, budget: &budget)
-                if !childText.isEmpty {
-                    pieces.append(childText)
-                }
-            }
-        }
-        return pieces.joined(separator: "\n")
     }
 }
 
